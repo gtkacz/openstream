@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 
 use brp_proto::constants::AUDIO_SOURCE_LIST_TIMEOUT;
-use wasapi::{DeviceEnumerator, Direction, SessionState, initialize_mta};
+use wasapi::{Device, DeviceEnumerator, Direction, SessionState, initialize_mta};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -107,9 +107,41 @@ pub(super) fn another_window_audible(process_id: u32) -> Result<bool, AudioError
 fn enumerate_sessions() -> Result<Vec<SessionProcess>, AudioError> {
     let enumerator = DeviceEnumerator::new()
         .map_err(|error| windows_error("create device enumerator", error))?;
-    let device = enumerator
-        .get_default_device(&Direction::Render)
-        .map_err(|error| windows_error("get default render device", error))?;
+    // Session managers are per endpoint. Process loopback can capture an app on any output,
+    // including one assigned to it through the Windows volume mixer.
+    let outputs = enumerator
+        .get_device_collection(&Direction::Render)
+        .map_err(|error| windows_error("enumerate active render devices", error))?;
+    let count = outputs
+        .get_nbr_devices()
+        .map_err(|error| windows_error("count active render devices", error))?;
+    let mut found = Vec::new();
+    let mut scanned_output = false;
+    let mut first_error = None;
+    for index in 0..count {
+        let sessions = outputs
+            .get_device_at_index(index)
+            .map_err(|error| windows_error("get render device", error))
+            .and_then(|device| enumerate_device_sessions(&device));
+        match sessions {
+            Ok(sessions) => {
+                scanned_output = true;
+                found.extend(sessions);
+            }
+            Err(error) => {
+                // A device can disappear while opening it. Keep the sessions from other outputs.
+                tracing::debug!(index, %error, "could not enumerate sessions on render device");
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if !scanned_output && let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(found)
+}
+
+fn enumerate_device_sessions(device: &Device) -> Result<Vec<SessionProcess>, AudioError> {
     let manager = device
         .get_iaudiosessionmanager()
         .map_err(|error| windows_error("get audio session manager", error))?;

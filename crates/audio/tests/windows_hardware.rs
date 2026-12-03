@@ -13,10 +13,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brp_audio::{AppKey, AudioCapture, AudioSelection, PlatformAudioCapture, SendVolumeSupport};
+use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
 const PLAYER: &str = "powershell.exe";
 const SAMPLE_RATE: u32 = 48_000;
 const SETTLE: Duration = Duration::from_secs(3);
+const PLAYER_OUTPUT: &str = "BRP_TEST_PLAYER_OUTPUT";
+const PLAYER_TONE: &str = "BRP_TEST_PLAYER_TONE";
 
 fn gated() -> bool {
     std::env::var_os("BRP_HARDWARE_TESTS").is_some()
@@ -215,4 +218,100 @@ fn an_application_outside_the_selection_is_not_heard() {
     eprintln!("unselected: {heard:.4}");
     assert!(heard < 0.001, "{heard}");
     session.stop();
+}
+
+#[test]
+fn a_selected_application_on_a_non_default_output_is_heard() {
+    if let Ok(output) = std::env::var(PLAYER_OUTPUT) {
+        let tone = PathBuf::from(std::env::var_os(PLAYER_TONE).unwrap());
+        play_on_output(&output, &tone);
+        return;
+    }
+    if !gated() {
+        return;
+    }
+    initialize_mta().ok().unwrap();
+    let devices = DeviceEnumerator::new().unwrap();
+    let default = devices
+        .get_default_device(&Direction::Render)
+        .unwrap()
+        .get_id()
+        .unwrap();
+    let outputs = devices.get_device_collection(&Direction::Render).unwrap();
+    let Some(output) = (0..outputs.get_nbr_devices().unwrap())
+        .map(|index| {
+            outputs
+                .get_device_at_index(index)
+                .unwrap()
+                .get_id()
+                .unwrap()
+        })
+        .find(|id| *id != default)
+    else {
+        eprintln!("requires a second active audio output");
+        return;
+    };
+
+    let fixture = fixture("non-default-output");
+    let player_name = "brp-non-default-tone.exe";
+    let player_binary = fixture.dir.join(player_name);
+    fs::copy(std::env::current_exe().unwrap(), &player_binary).unwrap();
+    let key = AppKey::new(player_name);
+    let (backend, session, received) = capture(AudioSelection::Only(BTreeSet::from([key.clone()])));
+    let _player = Player(
+        Command::new(player_binary)
+            .args([
+                "--exact",
+                "a_selected_application_on_a_non_default_output_is_heard",
+            ])
+            .env(PLAYER_OUTPUT, output)
+            .env(PLAYER_TONE, &fixture.tone)
+            .spawn()
+            .unwrap(),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !backend
+        .sources()
+        .unwrap()
+        .iter()
+        .any(|source| source.key == key)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "player on the other output is missing"
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    let heard = level(&received);
+    assert!(heard > 0.01, "the selected player should be heard: {heard}");
+    session.stop();
+}
+
+fn play_on_output(output: &str, tone: &Path) {
+    initialize_mta().ok().unwrap();
+    let devices = DeviceEnumerator::new().unwrap();
+    let device = devices.get_device(output).unwrap();
+    let mut client = device.get_iaudioclient().unwrap();
+    let format = WaveFormat::new(16, 16, &SampleType::Int, SAMPLE_RATE as usize, 2, None);
+    let mode = StreamMode::PollingShared {
+        autoconvert: true,
+        buffer_duration_hns: 0,
+    };
+    client
+        .initialize_client(&format, &Direction::Render, &mode)
+        .unwrap();
+    let render = client.get_audiorenderclient().unwrap();
+    let wav = fs::read(tone).unwrap();
+    let mut samples = &wav[44..];
+    client.start_stream().unwrap();
+    while !samples.is_empty() {
+        let frames =
+            (client.get_available_space_in_frames().unwrap() as usize).min(samples.len() / 4);
+        let (buffer, rest) = samples.split_at(frames * 4);
+        render.write_to_device(frames, buffer, None).unwrap();
+        samples = rest;
+        thread::sleep(Duration::from_millis(5));
+    }
+    client.stop_stream().unwrap();
 }
