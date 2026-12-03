@@ -63,19 +63,6 @@ pub fn asset_name(version: Version, platform: &str) -> String {
     format!("{}{ARCHIVE_EXTENSION}", release_dir_name(version, platform))
 }
 
-/// The release to offer a build of `platform` (`None` when nothing is published for it), given
-/// the URL the latest-release page led to.
-pub fn offered(
-    platform: Option<&str>,
-    current: Version,
-    final_url: &str,
-) -> Result<Option<Release>, UpdateError> {
-    match platform {
-        Some(_) => newer_release(current, final_url),
-        None => Ok(None),
-    }
-}
-
 /// The release the latest-release page led to, when it is newer than `current`. `final_url` is
 /// the URL after every redirect, ending in `/releases/tag/vX.Y.Z`.
 pub fn newer_release(current: Version, final_url: &str) -> Result<Option<Release>, UpdateError> {
@@ -168,17 +155,6 @@ mod tests {
         assert_eq!(
             asset_name(version, "macos-aarch64"),
             format!("brp-0.5.0-macos-aarch64{ARCHIVE_EXTENSION}")
-        );
-    }
-
-    #[test]
-    fn a_build_with_no_published_platform_is_never_offered_an_update() {
-        let url = "https://github.com/gtkacz/openstream/releases/tag/v9.0.0";
-        assert_eq!(offered(None, Version(1, 0, 0), url).unwrap(), None);
-        assert!(
-            offered(Some("macos-aarch64"), Version(1, 0, 0), url)
-                .unwrap()
-                .is_some()
         );
     }
 

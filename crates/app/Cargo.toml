@@ -15,7 +15,6 @@ brp-proto.workspace = true
 brp-codec.workspace = true
 brp-capture.workspace = true
 brp-net.workspace = true
-brp-pipeline.workspace = true
 brp-room.workspace = true
 brp-audio.workspace = true
 brp-voiceproc.workspace = true

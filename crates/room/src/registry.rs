@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use brp_proto::{AudioMix, ChromaLayout, LiveInfo, PixelFormat, Preset, ProtoErro
 
 use crate::codecs::EncoderFactory;
 use crate::error::RoomError;
+use crate::gossip::lock;
 use crate::snapshot::{AudioCaptureState, EncoderView, OwnAudioView, OwnLiveView, PresetView};
 
 pub type ChangeNotify = Arc<dyn Fn() + Send + Sync>;
@@ -531,10 +532,6 @@ impl LiveRegistry {
         }
     }
 
-    pub fn audio_enabled(&self) -> bool {
-        lock(&self.inner).audio.enabled
-    }
-
     pub fn audio_view(&self) -> OwnAudioView {
         let inner = lock(&self.inner);
         let audio = &inner.audio;
@@ -931,12 +928,6 @@ fn validate_presets(
         })?;
     }
     Ok(())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]

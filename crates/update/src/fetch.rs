@@ -11,7 +11,7 @@ use crate::apply::Staged;
 use crate::archive::extract;
 use crate::error::UpdateError;
 use crate::install::Install;
-use crate::release::{Release, Version, asset_name, checksum_for, offered, release_dir_name};
+use crate::release::{Release, Version, asset_name, checksum_for, newer_release, release_dir_name};
 use crate::{
     CHECKSUMS_FILE, PLATFORM, RELEASES_URL, STAGING_PREFIX, UPDATE_CHECK_TIMEOUT, USER_AGENT,
 };
@@ -30,7 +30,7 @@ pub async fn check(current: Version) -> Result<Option<Release>, UpdateError> {
         .send()
         .await?
         .error_for_status()?;
-    offered(PLATFORM, current, response.url().as_str())
+    newer_release(current, response.url().as_str())
 }
 
 /// Downloads the platform archive for `release` into a staging directory inside `install.dir`,

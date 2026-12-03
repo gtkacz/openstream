@@ -278,11 +278,10 @@ impl FfmpegDecoder {
             }
             check("avcodec_receive_frame", result)?;
             let decoded = unsafe { &*self.frame.0 };
-            let source = if let Some(format) = self
+            let source = if self
                 .hw_pix_fmt
-                .filter(|format| decoded.format == *format as c_int)
+                .is_some_and(|format| decoded.format == format as c_int)
             {
-                let _ = format;
                 self.sw_frame.unref();
                 check("av_hwframe_transfer_data", unsafe {
                     ff::av_hwframe_transfer_data(self.sw_frame.0, self.frame.0, 0)

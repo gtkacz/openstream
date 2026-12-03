@@ -55,16 +55,6 @@ pub const PLATFORM: Option<&str> = Some("linux-x86_64");
 )))]
 pub const PLATFORM: Option<&str> = None;
 
-/// The platform name the staging scripts give a published build for `os` and `arch` (Rust's
-/// `std::env::consts` spellings), or `None` where no release is published.
-pub fn platform_name(os: &str, arch: &str) -> Option<&'static str> {
-    match (os, arch) {
-        ("linux", "x86_64") => Some("linux-x86_64"),
-        ("windows", "x86_64") => Some("windows-x86_64"),
-        ("macos", "aarch64") => Some("macos-aarch64"),
-        _ => None,
-    }
-}
 /// The archive format the publish job uses for this platform, and so the one `extract` reads.
 #[cfg(windows)]
 pub const ARCHIVE_EXTENSION: &str = ".zip";
@@ -74,31 +64,6 @@ pub const ARCHIVE_EXTENSION: &str = ".tar.gz";
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn each_published_platform_is_named_the_way_the_staging_scripts_do() {
-        assert_eq!(platform_name("linux", "x86_64"), Some("linux-x86_64"));
-        assert_eq!(platform_name("windows", "x86_64"), Some("windows-x86_64"));
-        assert_eq!(platform_name("macos", "aarch64"), Some("macos-aarch64"));
-    }
-
-    #[test]
-    fn a_platform_without_a_published_release_has_no_name() {
-        // The release workflow builds Apple Silicon only; an Intel build must not ask for an
-        // archive that is never uploaded, nor an ARM Linux build for the x86_64 one.
-        assert_eq!(platform_name("macos", "x86_64"), None);
-        assert_eq!(platform_name("linux", "aarch64"), None);
-        assert_eq!(platform_name("windows", "aarch64"), None);
-        assert_eq!(platform_name("freebsd", "x86_64"), None);
-    }
-
-    #[test]
-    fn this_build_asks_for_its_own_platform() {
-        assert_eq!(
-            PLATFORM,
-            platform_name(std::env::consts::OS, std::env::consts::ARCH)
-        );
-    }
 
     #[test]
     fn windows_releases_are_zips_and_every_other_platform_is_a_tarball() {

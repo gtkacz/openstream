@@ -185,22 +185,6 @@ async fn serve_watch(
                 }
             }
             Ok(ViewerMessage::Unsubscribe) | Err(_) => break,
-            Ok(ViewerMessage::Stats {
-                frames_received,
-                frames_dropped,
-                decode_fps,
-                rtt_ms,
-            }) => {
-                tracing::trace!(
-                    live_id,
-                    preset_id,
-                    frames_received,
-                    frames_dropped,
-                    decode_fps,
-                    rtt_ms,
-                    "viewer stats"
-                );
-            }
             Ok(other) => tracing::debug!(?other, "control message not supported in this phase"),
         }
     }
