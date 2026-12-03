@@ -65,10 +65,9 @@ across rooms and in everyone else's window, with no colour of its own.
 
 ## App icon
 
-A CRT drawn in scanlines: thirteen rows make a disc, the O, and the rows left unlit make the S, whose
-curve is a 1:3 oscilloscope figure. The mark is one compound shape in one colour, so it holds as a
-silhouette. The scanlines blur together at favicon size, so there the disc fills in and keeps only
-the S. Inside the app the mark takes the phosphor's colour. The desktop icon keeps its own colours.
+An eight-sided outline with two linked rings and a short arc cut out of it. The mark is one compound
+shape in one colour, so it holds as a silhouette, and the favicon uses it unchanged. Inside the app
+the mark takes the phosphor's colour. The desktop icon keeps its own colours.
 Files and how to regenerate them: [crates/app/assets/icon](crates/app/assets/icon/README.md).
 
 ## Layout
