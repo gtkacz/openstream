@@ -167,6 +167,8 @@ impl Drop for Session {
 struct State {
     core: pw::core::CoreRc,
     graph: RefCell<Graph>,
+    pending_nodes: RefCell<BTreeMap<u32, Node>>,
+    pending_inputs: RefCell<Vec<Port>>,
     /// Our capture stream's node id. `Stream::node_id` is unassigned until the stream is paused,
     /// so it is learned from the registry instead, via `Graph`'s `NodeVerdict::Own`.
     stream_node: RefCell<Option<u32>>,
@@ -221,7 +223,7 @@ fn run(
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(pw_error)?;
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(pw_error)?;
     let core = context.connect_rc(None).map_err(pw_error)?;
-    let registry = core.get_registry().map_err(pw_error)?;
+    let registry = core.get_registry_rc().map_err(pw_error)?;
 
     let stream = pw::stream::StreamBox::new(
         &core,
@@ -295,6 +297,8 @@ fn run(
     let state = Rc::new(State {
         core: core.clone(),
         graph: RefCell::new(Graph::new(process_id, own_binary(), selection)),
+        pending_nodes: RefCell::default(),
+        pending_inputs: RefCell::default(),
         stream_node: RefCell::new(None),
         inputs: RefCell::new(Inputs::default()),
         owners,
@@ -302,11 +306,13 @@ fn run(
     });
     let on_global = state.clone();
     let on_remove = state.clone();
-    let _registry_listener = registry
-        .add_listener_local()
-        .global(move |global| on_global.global(global))
-        .global_remove(move |id| on_remove.remove(id))
-        .register();
+    let on_client = state.clone();
+    let _registry_listener = watch_registry(
+        &registry,
+        move |global| on_global.global(global),
+        move |id, client| on_client.add_client(id, client),
+        move |id| on_remove.remove(id),
+    );
 
     // Distinguishes a deliberate `Session::stop()`/`Drop` (expected exit, `Ok`) from the mainloop
     // returning for any other reason (daemon disconnect, core error) — the latter must surface
@@ -378,36 +384,47 @@ fn run(
     })
 }
 
-/// One `pw-dump`-style roundtrip: connect, listen, ask for a `done`, and quit the loop when it
-/// arrives. Capture's long-lived listeners are the wrong shape for a question that has an answer.
+/// Take a snapshot of playback nodes and the full properties of their owners.
 fn list(process_id: u32) -> Result<Vec<AudioSource>, AudioError> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(pw_error)?;
     let context = pw::context::ContextRc::new(&mainloop, None).map_err(pw_error)?;
     let core = context.connect_rc(None).map_err(pw_error)?;
-    let registry = core.get_registry().map_err(pw_error)?;
+    let registry = core.get_registry_rc().map_err(pw_error)?;
 
-    let seen_clients = Rc::new(RefCell::new(Vec::<(u32, Client)>::new()));
-    let seen_nodes = Rc::new(RefCell::new(Vec::<Node>::new()));
-    let _registry_listener = {
-        let clients = seen_clients.clone();
-        let nodes = seen_nodes.clone();
-        registry
-            .add_listener_local()
-            .global(move |global| {
-                let Some(props) = global.props else { return };
-                match global.type_ {
-                    ObjectType::Client => clients.borrow_mut().push((global.id, client_of(props))),
-                    ObjectType::Node => nodes.borrow_mut().push(node_of(global.id, props)),
-                    _ => {}
+    let seen_clients = Rc::new(RefCell::new(BTreeMap::<u32, Client>::new()));
+    let seen_nodes = Rc::new(RefCell::new(BTreeMap::<u32, Node>::new()));
+    let _registry_listener = watch_registry(
+        &registry,
+        {
+            let nodes = seen_nodes.clone();
+            move |global| {
+                if global.type_ == ObjectType::Node
+                    && let Some(props) = global.props
+                {
+                    nodes
+                        .borrow_mut()
+                        .insert(global.id, node_of(global.id, props));
                 }
-            })
-            .register()
-    };
+            }
+        },
+        {
+            let clients = seen_clients.clone();
+            move |id, client| {
+                clients.borrow_mut().insert(id, client);
+            }
+        },
+        {
+            let clients = seen_clients.clone();
+            let nodes = seen_nodes.clone();
+            move |id| {
+                clients.borrow_mut().remove(&id);
+                nodes.borrow_mut().remove(&id);
+            }
+        },
+    );
 
-    // Issued after the registry bind, so every global the server already had arrives before the
-    // matching `done`: methods are handled in order and events are delivered in order.
-    let asked = core.sync(0).map_err(pw_error)?.seq();
+    let registry_sync = core.sync(0).map_err(pw_error)?.seq();
     let done = Rc::new(Cell::new(false));
     let core_error = Rc::new(RefCell::new(None::<String>));
     let _core_listener = {
@@ -415,9 +432,25 @@ fn list(process_id: u32) -> Result<Vec<AudioSource>, AudioError> {
         let quit_on_error = mainloop.clone();
         let done = done.clone();
         let core_error = core_error.clone();
+        let sync_core = core.clone();
+        let sync_error = core_error.clone();
+        let metadata_sync = Cell::new(None);
         core.add_listener_local()
             .done(move |id, seq| {
-                if id == pw::core::PW_ID_CORE && seq.seq() == asked {
+                if id != pw::core::PW_ID_CORE {
+                    return;
+                }
+                if seq.seq() == registry_sync {
+                    // The first fence receives the globals. Client binds issued by their callbacks
+                    // need a second fence before the snapshot can use their full properties.
+                    match sync_core.sync(0) {
+                        Ok(seq) => metadata_sync.set(Some(seq.seq())),
+                        Err(error) => {
+                            *sync_error.borrow_mut() = Some(error.to_string());
+                            quit_on_done.quit();
+                        }
+                    }
+                } else if metadata_sync.get() == Some(seq.seq()) {
                     done.set(true);
                     quit_on_done.quit();
                 }
@@ -459,54 +492,140 @@ fn list(process_id: u32) -> Result<Vec<AudioSource>, AudioError> {
     for (id, client) in seen_clients.take() {
         graph.add_client(id, client);
     }
-    for node in seen_nodes.take() {
+    for node in seen_nodes.take().into_values() {
         graph.add_node(node);
     }
     Ok(graph.sources())
 }
 
-impl State {
-    fn global(&self, global: &pw::registry::GlobalObject<&pw::spa::utils::dict::DictRef>) {
-        let Some(props) = global.props else { return };
-        match global.type_ {
-            ObjectType::Client => {
-                self.graph
-                    .borrow_mut()
-                    .add_client(global.id, client_of(props));
+type ClientProxies = BTreeMap<u32, (pw::client::ClientListener, pw::client::Client)>;
+type Global<'a> = pw::registry::GlobalObject<&'a pw::spa::utils::dict::DictRef>;
+
+fn watch_registry(
+    registry: &pw::registry::RegistryRc,
+    on_global: impl Fn(&Global<'_>) + 'static,
+    on_client: impl Fn(u32, Client) + 'static,
+    on_remove: impl Fn(u32) + 'static,
+) -> pw::registry::Listener {
+    let proxies = Rc::new(RefCell::new(ClientProxies::new()));
+    registry
+        .add_listener_local()
+        .global({
+            let registry = registry.clone();
+            let proxies = proxies.clone();
+            let on_client = Rc::new(on_client);
+            move |global| {
+                if global.type_ == ObjectType::Client {
+                    let on_client = on_client.clone();
+                    watch_client(&registry, &proxies, global, move |id, client| {
+                        on_client(id, client)
+                    });
+                } else {
+                    on_global(global);
+                }
             }
-            ObjectType::Node => {
-                let id = global.id;
-                let node = node_of(id, props);
-                let name = node.name.clone();
-                let verdict = self.graph.borrow_mut().add_node(node);
-                // Built, and the old list freed, outside the lock the data thread also takes.
+        })
+        .global_remove(move |id| {
+            proxies.borrow_mut().remove(&id);
+            on_remove(id);
+        })
+        .register()
+}
+
+fn watch_client(
+    registry: &pw::registry::Registry,
+    proxies: &RefCell<ClientProxies>,
+    global: &Global<'_>,
+    on_client: impl Fn(u32, Client) + 'static,
+) {
+    let id = global.id;
+    let proxy = match registry.bind::<pw::client::Client, _>(global) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            tracing::debug!(id, %error, "could not bind PipeWire client for its properties");
+            return;
+        }
+    };
+    // Registry announcements expose a subset of properties. Client info includes the binary
+    // and the kernel-verified PID, including for clients connected through pipewire-pulse.
+    let seen = Cell::new(false);
+    let listener = proxy
+        .add_listener_local()
+        .info(move |info| {
+            if let Some(props) = info.props().filter(|_| !seen.replace(true)) {
+                on_client(id, client_of(props));
+            }
+        })
+        .register();
+    proxies.borrow_mut().insert(id, (listener, proxy));
+}
+
+impl State {
+    fn add_client(&self, id: u32, client: Client) {
+        self.graph.borrow_mut().add_client(id, client);
+        for (_, node) in self
+            .pending_nodes
+            .borrow_mut()
+            .extract_if(.., |_, node| node.client == Some(id))
+        {
+            self.add_node(node);
+        }
+    }
+
+    fn add_node(&self, node: Node) {
+        let id = node.id;
+        let name = node.name.clone();
+        let verdict = self.graph.borrow_mut().add_node(node);
+        match verdict {
+            NodeVerdict::Own => {
+                *self.stream_node.borrow_mut() = Some(id);
+                for port in self
+                    .pending_inputs
+                    .take()
+                    .into_iter()
+                    .filter(|port| port.node == id)
+                {
+                    self.own_port(port.id, port.direction_out, &port.channel);
+                }
+            }
+            NodeVerdict::Linked => {
+                // Build and free the owners list outside the lock the data thread also takes.
                 let owners = self.graph.borrow().slot_owners();
                 let _previous = std::mem::replace(&mut *lock(&self.owners), owners);
-                match verdict {
-                    NodeVerdict::Own => {
-                        *self.stream_node.borrow_mut() = Some(id);
-                    }
-                    NodeVerdict::Linked => {
-                        let plans = self.graph.borrow().pending_links(id);
-                        for plan in plans {
-                            self.link(plan);
-                        }
-                    }
-                    NodeVerdict::Unresolved => {
-                        tracing::warn!(
-                            node = id,
-                            name = name.as_deref().unwrap_or(""),
-                            "could not resolve the pid owning this audio output node; leaving it unlinked"
-                        );
-                    }
-                    NodeVerdict::NotSelected => {
-                        tracing::debug!(
-                            node = id,
-                            name = name.as_deref().unwrap_or(""),
-                            "this application is not in the audio selection; leaving it unlinked"
-                        );
-                    }
-                    NodeVerdict::Ignored => {}
+                for plan in self.graph.borrow().pending_links(id) {
+                    self.link(plan);
+                }
+            }
+            NodeVerdict::Unresolved => {
+                tracing::warn!(
+                    node = id,
+                    name = name.as_deref().unwrap_or(""),
+                    "could not resolve the pid owning this audio output node; leaving it unlinked"
+                );
+            }
+            NodeVerdict::NotSelected => {
+                tracing::debug!(
+                    node = id,
+                    name = name.as_deref().unwrap_or(""),
+                    "this application is not in the audio selection; leaving it unlinked"
+                );
+            }
+            NodeVerdict::Ignored => {}
+        }
+    }
+
+    fn global(&self, global: &Global<'_>) {
+        let Some(props) = global.props else { return };
+        match global.type_ {
+            ObjectType::Node => {
+                let node = node_of(global.id, props);
+                if node
+                    .client
+                    .is_some_and(|id| !self.graph.borrow().has_client(id))
+                {
+                    self.pending_nodes.borrow_mut().insert(node.id, node);
+                } else {
+                    self.add_node(node);
                 }
             }
             ObjectType::Port => {
@@ -518,7 +637,8 @@ impl State {
                     .get(*pw::keys::AUDIO_CHANNEL)
                     .unwrap_or("")
                     .to_string();
-                if Some(node) == *self.stream_node.borrow() {
+                let stream_node = *self.stream_node.borrow();
+                if Some(node) == stream_node {
                     self.own_port(global.id, direction_out, &channel);
                     return;
                 }
@@ -528,7 +648,9 @@ impl State {
                     direction_out,
                     channel,
                 };
-                if let Some(plan) = self.graph.borrow_mut().add_port(port) {
+                if !direction_out && stream_node.is_none() {
+                    self.pending_inputs.borrow_mut().push(port);
+                } else if let Some(plan) = self.graph.borrow_mut().add_port(port) {
                     self.link(plan);
                 }
             }
@@ -564,6 +686,12 @@ impl State {
     }
 
     fn remove(&self, id: u32) {
+        self.pending_nodes
+            .borrow_mut()
+            .retain(|node_id, node| *node_id != id && node.client != Some(id));
+        self.pending_inputs
+            .borrow_mut()
+            .retain(|port| port.id != id && port.node != id);
         self.graph.borrow_mut().remove(id);
         // Links to a removed node die with it on the server; dropping our proxies just tidies up.
         self.links.borrow_mut().retain(|(node, _)| *node != id);
@@ -657,21 +785,24 @@ fn own_binary() -> AppKey {
     }
 }
 
-/// What a Client global says about its owner. The binary property is the identity: a node's own
-/// properties often lack it while its client carries it.
+/// Resolve the application identity separately from the kernel-verified connection owner.
 fn client_of(props: &pw::spa::utils::dict::DictRef) -> Client {
     let pid: Option<u32> = props
         .get(*pw::keys::SEC_PID)
         .and_then(|pid| pid.parse().ok());
+    let key = props
+        .get(*pw::keys::APP_PROCESS_BINARY)
+        .filter(|binary| !binary.is_empty())
+        .map(AppKey::new);
+    let proxied = props.get(*pw::keys::CLIENT_API) == Some("pipewire-pulse");
+    let key = if proxied {
+        key
+    } else {
+        key.or_else(|| pid.and_then(binary_of_pid))
+    };
     Client {
         pid,
-        // The fallback is a fallback: every client observed on the dev machine carries the binary.
-        // A client that reaches the daemon through pipewire-pulse has the pulse daemon's verified
-        // pid, so falling back to it can name `pipewire-pulse` rather than the application.
-        key: props
-            .get(*pw::keys::APP_PROCESS_BINARY)
-            .map(AppKey::new)
-            .or_else(|| pid.and_then(binary_of_pid)),
+        key,
         label: props.get(*pw::keys::APP_NAME).map(str::to_string),
     }
 }

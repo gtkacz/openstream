@@ -1,5 +1,6 @@
 //! Runs the PipeWire backend against the machine's real daemon. Gated, because it needs a session
-//! with PipeWire and `pw-cat`. It plays into a throwaway null sink, so nothing reaches the speakers.
+//! with PipeWire, `pw-cat`, and `paplay`. It plays into a throwaway null sink, so nothing reaches
+//! the speakers.
 //!
 //! ```text
 //! BRP_AUDIO_TESTS=1 cargo test -p brp-audio --test linux_pipewire -- --nocapture --test-threads=1
@@ -283,4 +284,41 @@ fn the_listing_follows_an_application_starting_and_stopping() {
     assert!(eventually(true), "a started application appears");
     drop(playing);
     assert!(eventually(false), "a stopped application disappears");
+}
+
+#[test]
+fn a_pulse_application_is_listed_and_captured_by_its_own_identity() {
+    if !gated() {
+        return;
+    }
+    let fixture = fixture("pulse-selection");
+    let capture = PlatformAudioCapture::new(std::process::id());
+    let key = AppKey::new("brp-pulse-test");
+    let received = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let sink = received.clone();
+    let session = capture
+        .start(
+            AudioSelection::Only(BTreeSet::from([key.clone()])),
+            Box::new(move |chunk| sink.lock().unwrap().extend(chunk.samples)),
+        )
+        .unwrap();
+
+    let _playing = Running(
+        Command::new("paplay")
+            .args(["--device", NULL_SINK, "--client-name", "BRP Pulse Test"])
+            .env("PULSE_PROP", "application.process.binary=brp-pulse-test")
+            .arg(&fixture.tone)
+            .spawn()
+            .unwrap(),
+    );
+    let heard = level(&received);
+    let sources = capture.sources().unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.key == key && source.label == "BRP Pulse Test"),
+        "the Pulse application should appear under its own name: {sources:?}"
+    );
+    assert!(close_to(heard, AMPLITUDE / 2f32.sqrt()), "{heard}");
+    session.stop();
 }

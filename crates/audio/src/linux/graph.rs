@@ -80,8 +80,7 @@ pub enum NodeVerdict {
     /// or the client itself has no resolvable pid). Left unlinked: missing a participant's audio
     /// is safer than looping our own back in on an unverified guess.
     Unresolved,
-    /// Not an application output node, or one of our own excluded by resolved pid even without a
-    /// name match (e.g. our own cpal playback stream).
+    /// Not an application output node, owned by PipeWire itself, or one of our own playback nodes.
     Ignored,
     /// An application output node whose identity is not in the selection, or has no identity while
     /// a selection is in force. Distinct from `Ignored` so logs and tests can tell "not audio"
@@ -123,6 +122,10 @@ impl Graph {
         self.clients.insert(id, client);
     }
 
+    pub fn has_client(&self, id: u32) -> bool {
+        self.clients.contains_key(&id)
+    }
+
     /// Classifies a node and, if it is a foreign application output this session carries, tracks
     /// it for linking.
     pub fn add_node(&mut self, node: Node) -> NodeVerdict {
@@ -138,6 +141,11 @@ impl Graph {
         // Both exclusions run ahead of the predicate, so neither our own playback nor a second brp
         // instance on this machine can be linked even if a hand-edited settings file names brp.
         if pid == Some(self.own_process_id) || key.as_ref() == Some(&self.own_binary) {
+            return NodeVerdict::Ignored;
+        }
+        // PipeWire's own filter-chain outputs can have the same class as application streams.
+        // Capturing them would also pick up the mixed audio those filters receive.
+        if key.as_ref().is_some_and(|key| key.as_str() == "pipewire") {
             return NodeVerdict::Ignored;
         }
         if pid.is_none() {
@@ -460,6 +468,18 @@ mod tests {
         sink.media_class = "Audio/Sink".into();
         assert_eq!(graph.add_node(sink), NodeVerdict::Ignored);
         assert_eq!(graph.add_port(port(21, 20, "FL")), None);
+    }
+
+    #[test]
+    fn pipewire_filter_outputs_are_excluded_from_application_audio() {
+        let mut graph = graph(AudioSelection::All);
+        graph.add_client(50, app(1000, "pipewire", "pipewire"));
+        let mut filter_output = node(10, Some(50));
+        filter_output.name = Some("effect_output.device_eq".into());
+
+        assert_eq!(graph.add_node(filter_output), NodeVerdict::Ignored);
+        assert!(graph.sources().is_empty());
+        assert_eq!(graph.add_port(port(11, 10, "FL")), None);
     }
 
     #[test]

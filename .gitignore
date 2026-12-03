@@ -29,3 +29,7 @@ rustc-ice-*.txt
 
 # Claude Code worktrees live inside the checkout
 .claude/worktrees/
+
+# Custom
+.superpowers/
+*brag*
