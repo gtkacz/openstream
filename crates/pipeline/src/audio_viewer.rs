@@ -93,7 +93,6 @@ impl DecodeLoop {
         // One slot is played per packet duration, on a fixed cadence so the track fills at the
         // rate the device drains it.
         let mut next_tick = Instant::now() + AUDIO_PACKET_DURATION;
-        let cushion = vec![0.0f32; cushion_samples()];
         // False while the jitter buffer is priming; the first packet of every run pre-rolls the
         // cushion so the device never asks for more than the track holds.
         let mut primed = false;
@@ -124,34 +123,44 @@ impl DecodeLoop {
                 Err(_elapsed) => {}
             }
             next_tick += AUDIO_PACKET_DURATION;
-            match jitter.pop(Instant::now()) {
-                Slot::Packet(packet) => {
-                    if !primed {
-                        self.track.push(&cushion);
-                        primed = true;
-                    }
-                    match self.decoder.decode(&packet) {
-                        // A decoder can swallow a packet (libopus does on its pre-skip); the slot
-                        // is spent either way, so the track still owes the device its 20 ms.
-                        Ok(frames) if frames.is_empty() => self
-                            .track
-                            .push(&AudioFrame::silence(packet.capture_ts_us).samples),
-                        Ok(frames) => {
-                            for frame in frames {
-                                self.track.push(&frame.samples);
-                            }
-                        }
-                        Err(error) => {
-                            tracing::debug!(seq = packet.seq, %error, "audio decode failed");
-                            self.track
-                                .push(&AudioFrame::silence(packet.capture_ts_us).samples);
-                        }
+            play_slot(
+                jitter.pop(Instant::now()),
+                self.decoder.as_mut(),
+                &self.track,
+                &mut primed,
+            );
+        }
+    }
+}
+
+/// Spends one packet duration of playout. Apart from the loop so that a test can drive it on a
+/// virtual clock.
+fn play_slot(slot: Slot, decoder: &mut dyn AudioDecoder, track: &Track, primed: &mut bool) {
+    match slot {
+        Slot::Packet(packet) => {
+            if !*primed {
+                track.push(&vec![0.0; cushion_samples()]);
+                *primed = true;
+            }
+            match decoder.decode(&packet) {
+                // A decoder can swallow a packet (libopus does on its pre-skip); the slot
+                // is spent either way, so the track still owes the device its 20 ms.
+                Ok(frames) if frames.is_empty() => {
+                    track.push(&AudioFrame::silence(packet.capture_ts_us).samples)
+                }
+                Ok(frames) => {
+                    for frame in frames {
+                        track.push(&frame.samples);
                     }
                 }
-                Slot::Silence => self.track.push(&AudioFrame::silence(0).samples),
-                Slot::Waiting => primed = false,
+                Err(error) => {
+                    tracing::debug!(seq = packet.seq, %error, "audio decode failed");
+                    track.push(&AudioFrame::silence(packet.capture_ts_us).samples);
+                }
             }
         }
+        Slot::Silence => track.push(&AudioFrame::silence(0).samples),
+        Slot::Waiting => *primed = false,
     }
 }
 
@@ -233,79 +242,45 @@ mod tests {
 
     /// A device buffer larger than one packet is the normal case: cpal's PipeWire host hands the
     /// callback the server quantum, 1024 frames on a stock daemon. Without a cushion in front of
-    /// the track, production and consumption both run at 20 ms and every callback underruns.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_device_sized_callback_stops_underrunning_once_the_cushion_is_in() {
+    /// the track, production and consumption both run at 20 ms and callbacks underrun. The clock
+    /// is virtual because a busy CI runner stalls a real one for longer than the cushion lasts.
+    #[test]
+    fn a_device_sized_callback_stops_underrunning_once_the_cushion_is_in() {
         const DEVICE_FRAMES: u64 = 1024;
+        const PACKETS: u32 = 60;
         const WARM_UP: Duration = Duration::from_millis(200);
-        const RUN: Duration = Duration::from_millis(1200);
 
         let mixer = Mixer::new();
         let track = mixer.add_track([3; 32]);
-        let (tx, rx) = mpsc::channel(16);
-        let viewer = AudioViewer::start(
-            Handle::current(),
-            rx,
-            Box::new(FakeAudioDecoder),
-            track.clone(),
-            Arc::new(AudioViewerStats::default()),
-        );
+        let start = Instant::now();
+        let mut jitter = JitterBuffer::new(start);
+        let mut encoder = FakeAudioEncoder::default();
+        let mut decoder = FakeAudioDecoder;
+        let mut out = vec![0.0f32; (DEVICE_FRAMES * u64::from(AUDIO_CHANNELS)) as usize];
+        let (mut renders, mut warm, mut primed, mut audible) = (0u64, None, false, false);
+        for seq in 0..PACKETS {
+            let now = AUDIO_PACKET_DURATION * seq;
+            while Duration::from_micros(
+                renders * DEVICE_FRAMES * 1_000_000 / u64::from(AUDIO_SAMPLE_RATE),
+            ) < now
+            {
+                mixer.render(&mut out);
+                audible |= out.iter().all(|s| (*s - 0.5).abs() < 1e-3);
+                renders += 1;
+            }
+            if now >= WARM_UP {
+                warm.get_or_insert(track.underruns());
+            }
+            let mut frame = AudioFrame::silence(u64::from(seq) * 20_000);
+            frame.samples.fill(0.5);
+            jitter.push(encoder.encode(&frame).unwrap().remove(0), start + now);
+            play_slot(jitter.pop(start + now), &mut decoder, &track, &mut primed);
+        }
 
-        // The publisher and the device both run off the wall clock at 48 kHz, so any reserve the
-        // track holds comes from the cushion and not from a pacing mismatch. Both sit on a plain
-        // thread, leaving the runtime to the decode loop whose cadence is what is under test.
-        let (underruns, renders, audible) = {
-            let (mixer, track) = (mixer.clone(), track.clone());
-            tokio::task::spawn_blocking(move || {
-                let mut encoder = FakeAudioEncoder::default();
-                let mut out = vec![0.0f32; (DEVICE_FRAMES * u64::from(AUDIO_CHANNELS)) as usize];
-                let start = Instant::now();
-                let (mut warm, mut audible) = (None, false);
-                let (mut seq, mut renders) = (0u64, 0u64);
-                while start.elapsed() < RUN {
-                    let elapsed = start.elapsed();
-                    let micros = elapsed.as_micros() as u64;
-                    let due_packets = micros / AUDIO_PACKET_DURATION.as_micros() as u64 + 1;
-                    let due_renders =
-                        (micros * u64::from(AUDIO_SAMPLE_RATE) / 1_000_000) / DEVICE_FRAMES;
-                    while seq < due_packets {
-                        let mut frame = AudioFrame::silence(seq * 20_000);
-                        frame.samples.fill(0.5);
-                        let packet = encoder.encode(&frame).unwrap().remove(0);
-                        tx.blocking_send(received(&packet)).unwrap();
-                        seq += 1;
-                    }
-                    while renders < due_renders {
-                        mixer.render(&mut out);
-                        audible |= out.iter().all(|s| (*s - 0.5).abs() < 1e-3);
-                        renders += 1;
-                    }
-                    if warm.is_none() && elapsed >= WARM_UP {
-                        warm = Some((track.underruns(), renders));
-                    }
-                    thread::sleep(Duration::from_micros(500));
-                }
-                let (warm_underruns, warm_renders) = warm.expect("the warm-up window elapsed");
-                (
-                    track.underruns() - warm_underruns,
-                    renders - warm_renders,
-                    audible,
-                )
-            })
-            .await
-            .unwrap()
-        };
-
-        // Without the cushion this harness underruns six or seven of these callbacks; a loaded
-        // machine can still deschedule the decode thread past the cushion once or twice.
-        assert!(
-            underruns * 12 <= renders,
-            "{underruns} of the {renders} device callbacks after warm-up underran"
-        );
+        assert_eq!(Some(track.underruns()), warm, "underruns after warm-up");
         assert!(
             audible,
             "a whole callback of the publisher's audio was mixed"
         );
-        viewer.stop();
     }
 }
