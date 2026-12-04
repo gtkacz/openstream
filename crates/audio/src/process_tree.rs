@@ -45,8 +45,10 @@ pub(crate) struct CapturePlan {
 }
 
 /// WASAPI can only include a process together with everything it started, so a selected application
-/// is captured only when its tree holds no other application's audio and not this process. Anything
-/// else would reach the room unchosen, or twice when the other application is selected as well.
+/// is captured only through a tree that holds no other application's audio and not this process.
+/// Anything else would reach the room unchosen, or twice when the other application is selected as
+/// well. When the application's topmost tree is not that clean, a lower one may be: a browser that
+/// opened this window from a link still plays through a separate audio process beside it.
 ///
 /// shortcut: a child that starts playing is heard until the next poll notices it, up to
 /// `AUDIO_SESSION_POLL_INTERVAL`, because Windows offers no way to capture a single process.
@@ -58,17 +60,27 @@ pub(crate) fn capture_plan(
 ) -> CapturePlan {
     let mut plan = CapturePlan::default();
     for (pid, key) in sessions.iter().filter(|(_, key)| selected.contains(key)) {
-        let Some(root) = application_root(*pid, key, processes) else {
+        let Some(top) = application_root(*pid, key, processes) else {
             continue;
         };
-        let shares_its_tree = in_tree(own_process, root, processes)
-            || sessions
-                .iter()
-                .any(|(other, other_key)| other_key != key && in_tree(*other, root, processes));
-        if shares_its_tree {
-            plan.held_back.insert(key.clone());
-        } else {
-            plan.roots.insert(root, key.clone());
+        let holds_only_this_application = |root: &u32| {
+            !in_tree(own_process, *root, processes)
+                && !sessions
+                    .iter()
+                    .any(|(other, other_key)| other_key != key && in_tree(*other, *root, processes))
+        };
+        let root = std::iter::successors(Some(*pid), |current| {
+            (*current != top).then(|| processes[current].parent)
+        })
+        .take_while(holds_only_this_application)
+        .last();
+        match root {
+            Some(root) => {
+                plan.roots.insert(root, key.clone());
+            }
+            None => {
+                plan.held_back.insert(key.clone());
+            }
         }
     }
     plan
@@ -229,6 +241,23 @@ mod tests {
             &processes,
         );
         assert_eq!(plan.held_back, keys(&["launcher.exe"]));
+    }
+
+    #[test]
+    fn a_browser_that_started_this_process_still_shares_its_audio_process() {
+        let mut processes = desktop();
+        processes.insert(30, info(20, "brp.exe"));
+        let plan = capture_plan(
+            &[session(21, "browser.exe"), session(30, "brp.exe")],
+            30,
+            &keys(&["browser.exe"]),
+            &processes,
+        );
+        assert_eq!(
+            plan.roots,
+            BTreeMap::from([(21, AppKey::new("browser.exe"))])
+        );
+        assert!(plan.held_back.is_empty());
     }
 
     #[test]

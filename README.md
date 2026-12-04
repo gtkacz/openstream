@@ -138,8 +138,9 @@ one WASAPI process-loopback client in exclude mode, which pauses while another
 OpenStream window has a room open, because it would be heard; a selection enumerates
 audio sessions and opens one include-tree client per selected application root,
 mixed into the same publisher stream. Windows can only include a process together
-with everything it started, so an application whose tree holds another application's
-audio is held back, and the dock says so. Requires Windows 10 version 2004. The
+with everything it started, so where an application's tree holds another application's
+audio only a part of it that does not is captured, and the application is held back,
+with the dock saying so, when there is no such part. Requires Windows 10 version 2004. The
 Windows audio path is compiled and linted on CI but has not run on hardware;
 `crates/audio/tests/windows_hardware.rs` checks it on a real machine.
 
