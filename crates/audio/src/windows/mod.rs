@@ -498,6 +498,9 @@ fn run_client(mut request: ClientRequest) -> Result<(), AudioError> {
     while !request.stop.load(Ordering::Relaxed) {
         if let Some(chunk) = read_chunk(&configured.capture, &mut bytes)? {
             (request.sink)(chunk);
+            // WASAPI events can coalesce. Each GetBuffer reads only one packet,
+            // so keep draining until empty before waiting for another wake-up.
+            continue;
         }
         let _ = configured.event.wait_for_event(EVENT_TIMEOUT_MS);
     }

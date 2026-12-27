@@ -1,7 +1,7 @@
 //! Sums one track per publisher into the output buffer with a gain each and a master mute.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use brp_audio::RenderFn;
@@ -11,6 +11,7 @@ pub type TrackKey = [u8; 32];
 
 struct TrackInner {
     buffer: Mutex<VecDeque<f32>>,
+    callback_samples: AtomicUsize,
     gain_bits: AtomicU32,
     underruns: AtomicU64,
     level_bits: AtomicU32,
@@ -33,10 +34,24 @@ impl Track {
         Self {
             inner: Arc::new(TrackInner {
                 buffer: Mutex::new(VecDeque::with_capacity(Self::capacity())),
+                callback_samples: AtomicUsize::new(0),
                 gain_bits: AtomicU32::new(gain.to_bits()),
                 underruns: AtomicU64::new(0),
                 level_bits: AtomicU32::new(0.0f32.to_bits()),
             }),
+        }
+    }
+
+    /// Keep at least one device callback plus a packet of scheduling slack.
+    /// Re-priming must count audio still queued from the previous run.
+    pub(crate) fn prime(&self, minimum: usize, packet: usize) {
+        let callback = self.inner.callback_samples.load(Ordering::Relaxed);
+        let wanted = minimum
+            .max(callback.saturating_add(packet))
+            .min(Self::capacity());
+        let mut buffer = lock(&self.inner.buffer);
+        if buffer.len() < wanted {
+            buffer.resize(wanted, 0.0);
         }
     }
 
@@ -179,6 +194,10 @@ impl Mixer {
         };
         let muted = self.muted();
         for track in state.tracks.values() {
+            track
+                .inner
+                .callback_samples
+                .store(out.len(), Ordering::Relaxed);
             let gain = track.gain();
             let Some(mut buffer) = try_lock(&track.inner.buffer) else {
                 track.inner.underruns.fetch_add(1, Ordering::Relaxed);

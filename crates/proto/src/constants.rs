@@ -130,7 +130,7 @@ pub const CAPTURE_MIX_MAX_LAG: Duration = Duration::from_millis(40);
 /// a track that starts empty never builds a reserve and every device callback larger than one
 /// packet underruns: this covers a 1024-frame quantum (21 ms, PipeWire's stock default) plus the
 /// scheduling jitter of the decode thread.
-pub const MIXER_TRACK_CUSHION: Duration = Duration::from_millis(80);
+pub const MIXER_TRACK_CUSHION: Duration = Duration::from_millis(40);
 
 /// The macOS bundle identifier. The app registers it with LaunchServices and audio capture
 /// excludes every process that carries it, so no OpenStream window hears another.

@@ -70,6 +70,15 @@ impl JitterBuffer {
         // Shrinking happens even while re-priming, so a long idle stretch still relaxes the depth.
         if now.duration_since(self.quiet_since) >= JITTER_SHRINK_AFTER {
             self.target = (self.target.saturating_sub(JITTER_STEP)).max(JITTER_INITIAL_DEPTH);
+            // Lowering the threshold alone leaves a steady stream permanently
+            // behind. Recover one packet per quiet period while over target.
+            if self.started
+                && self.queued() > self.target
+                && self.packets.remove(&self.next_seq).is_some()
+            {
+                self.next_seq += 1;
+                self.trimmed += 1;
+            }
             self.quiet_since = now;
         }
         if !self.started {
@@ -95,7 +104,9 @@ impl JitterBuffer {
         // A gap with audio queued behind it: wait until the queue is a full target deep, then
         // presume the missing packet late and move on.
         if self.queued() >= self.target {
-            self.next_seq += 1;
+            // Conceal one slot, then resume at the earliest available packet.
+            // Replaying the entire gap as silence would delay live audio.
+            self.next_seq = *self.packets.first_key_value().unwrap().0;
         }
         Slot::Silence
     }
@@ -258,6 +269,30 @@ mod tests {
         jb.push(packet(5), t0);
         jb.push(packet(6), t0);
         assert_eq!(seq_of(jb.pop(t0)), Some(3));
+    }
+
+    #[test]
+    fn large_sequence_gap_costs_only_one_full_buffer_slot() {
+        let now = Instant::now();
+        let mut jb = JitterBuffer::new(now);
+        for seq in [0, 500, 501, 502] {
+            jb.push(packet(seq), now);
+        }
+        assert_eq!(seq_of(jb.pop(now)), Some(0));
+        assert!(matches!(jb.pop(now), Slot::Silence));
+        assert_eq!(seq_of(jb.pop(now)), Some(500));
+    }
+
+    #[test]
+    fn steady_playback_recovers_excess_depth_after_a_quiet_period() {
+        let now = Instant::now();
+        let mut jb = JitterBuffer::new(now);
+        for seq in 0..5 {
+            jb.push(packet(seq), now);
+        }
+        assert_eq!(seq_of(jb.pop(now)), Some(0));
+        assert_eq!(seq_of(jb.pop(now + JITTER_SHRINK_AFTER)), Some(2));
+        assert_eq!(jb.trimmed(), 1);
     }
 
     #[test]

@@ -25,6 +25,11 @@ impl SourceState {
         if whole == 0 {
             return;
         }
+        // A burst can replace the entire queue after a capture discontinuity.
+        // Anchor the retained tail to the new chunk, even across a long gap.
+        if whole >= max_lag_samples() {
+            self.samples.clear();
+        }
         if self.samples.is_empty() {
             self.front_ts_us = Some(chunk.capture_ts_us);
         }
@@ -207,6 +212,18 @@ mod tests {
         assert!(first.samples.iter().all(|sample| *sample == 0.75));
         assert!(second.samples.iter().all(|sample| *sample == 0.75));
         assert_eq!(first.capture_ts_us, 41_000);
+    }
+
+    #[test]
+    fn replacing_all_samples_after_a_pause_resets_the_clock() {
+        let mut source = SourceState::default();
+        source.push(chunk(0.25, 10, 0));
+        source.push(chunk(
+            0.5,
+            max_lag_samples() / AUDIO_CHANNELS as usize + 48,
+            500_000,
+        ));
+        assert_eq!(source.front_ts_us, Some(501_000));
     }
 
     #[test]

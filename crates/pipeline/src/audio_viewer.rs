@@ -75,6 +75,12 @@ impl AudioViewer {
     }
 }
 
+impl Drop for AudioViewer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct DecodeLoop {
     runtime: Handle,
     packets: Receiver<ReceivedFrame>,
@@ -117,18 +123,20 @@ impl DecodeLoop {
                     self.stats
                         .trimmed
                         .store(jitter.trimmed(), Ordering::Relaxed);
-                    continue;
+                    // A ready receiver can win even a zero-duration timeout.
+                    if Instant::now() < next_tick {
+                        continue;
+                    }
                 }
                 Ok(None) => break,
                 Err(_elapsed) => {}
             }
             next_tick += AUDIO_PACKET_DURATION;
-            play_slot(
-                jitter.pop(Instant::now()),
-                self.decoder.as_mut(),
-                &self.track,
-                &mut primed,
-            );
+            let slot = jitter.pop(Instant::now());
+            self.stats
+                .trimmed
+                .store(jitter.trimmed(), Ordering::Relaxed);
+            play_slot(slot, self.decoder.as_mut(), &self.track, &mut primed);
         }
     }
 }
@@ -139,7 +147,7 @@ fn play_slot(slot: Slot, decoder: &mut dyn AudioDecoder, track: &Track, primed: 
     match slot {
         Slot::Packet(packet) => {
             if !*primed {
-                track.push(&vec![0.0; cushion_samples()]);
+                track.prime(cushion_samples(), AudioFrame::FRAME_LEN);
                 *primed = true;
             }
             match decoder.decode(&packet) {
@@ -238,6 +246,37 @@ mod tests {
         assert_eq!(stats.packets_received.load(Ordering::Relaxed), 6);
         drop(tx);
         viewer.stop();
+    }
+
+    #[test]
+    fn reprime_preserves_pending_audio_and_accounts_for_large_callbacks() {
+        let mixer = Mixer::new();
+        let track = mixer.add_track([1; 32]);
+        let mut out = vec![0.0; 4096 * AUDIO_CHANNELS as usize];
+        mixer.render(&mut out);
+        track.push(&[0.5, 0.5]);
+        for _ in 0..2 {
+            track.prime(cushion_samples(), AudioFrame::FRAME_LEN);
+        }
+        assert_eq!(track.queued(), out.len() + AudioFrame::FRAME_LEN);
+        mixer.render(&mut out);
+        assert_eq!(out[0], 0.5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_viewer_closes_its_receiver_even_while_the_sender_is_live() {
+        let (tx, rx) = mpsc::channel(1);
+        let viewer = AudioViewer::start(
+            Handle::current(),
+            rx,
+            Box::new(FakeAudioDecoder),
+            Mixer::new().add_track([1; 32]),
+            Arc::default(),
+        );
+        drop(viewer);
+        tokio::time::timeout(Duration::from_secs(2), tx.closed())
+            .await
+            .unwrap();
     }
 
     /// A device buffer larger than one packet is the normal case: cpal's PipeWire host hands the
